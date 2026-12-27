@@ -21,3 +21,4 @@
 
 git clone https://github.com/eamonxg/luci-theme-aurora.git package/luci-theme-aurora
 git clone https://github.com/eamonxg/luci-app-aurora-config.git package/luci-app-aurora-config
+git clone https://github.com/anothaDev/luci-theme-vantage.git package/vantage
