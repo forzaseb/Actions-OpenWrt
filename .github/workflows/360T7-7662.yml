@@ -1,0 +1,205 @@
+#
+# https://github.com/P3TERX/Actions-OpenWrt
+#
+# File: .github/workflows/openwrt-bulder.yml
+# Description: Build OpenWrt using GitHub Actions
+#
+# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
+#
+# This is free software, licensed under the MIT License.
+# See /LICENSE for more information.
+#
+
+name: Immortalwrt 21.02 360T7 New
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+
+env:
+  REPO_URL: https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf
+  REPO_BRANCH: openwrt-21.02
+  FEEDS_CONF: feeds.conf.default
+  CONFIG_FILE: 360t7-2102.config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  UPLOAD_BIN_DIR: true
+  UPLOAD_FIRMWARE: false
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    # 固定镜像版本，避免 ubuntu-latest 漂移到新版本后再次踩坑（2026-12 已切到 26.04）
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+
+    - name: Initialization Environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        # 1) 防御性处理：禁止 dpkg 的 postinst 在无 systemd 的 Runner 中启动/重启服务
+        printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+        sudo chmod +x /usr/sbin/policy-rc.d
+
+        # 2) 只做 update + install，不再做 full-upgrade（升级预装包正是本次失败的直接原因）
+        sudo apt-get -yqq purge firefox || true
+        sudo apt-get -yqq update
+        sudo apt-get -yqq clean
+
+        sudo apt-get install -y --no-install-recommends \
+          bc bison build-essential bzip2 ca-certificates ccache clang \
+          cmake cpio curl device-tree-compiler dos2unix file flex \
+          g++-multilib gawk gcc-multilib genisoimage gettext git jq \
+          libbpf-dev libclang-dev libdw-dev libelf-dev libncurses-dev libssl-dev lld \
+          llvm ninja-build patch perl pkgconf python3 python3-cryptography \
+          python3-dev python3-packaging python3-pyelftools python3-setuptools qemu-utils rsync swig \
+          unzip wget xz-utils zlib1g-dev zstd
+
+        # 3) timedatectl 依赖 systemd/dbus，在 Runner 里同样会失败，改为直接写时区文件
+        sudo ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
+        echo "$TZ" | sudo tee /etc/timezone >/dev/null
+
+        sudo mkdir -p /workdir
+        sudo chown "$USER":"$GROUPS" /workdir
+
+    - name: Clone source code
+      working-directory: /workdir
+      run: |
+        df -hT $PWD
+        git clone $REPO_URL -b $REPO_BRANCH openwrt
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+
+    - name: Load custom feeds
+      run: |
+        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
+        chmod +x $DIY_P1_SH
+        cd openwrt
+        $GITHUB_WORKSPACE/$DIY_P1_SH
+
+    - name: Update feeds
+      run: cd openwrt && ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: cd openwrt && ./scripts/feeds install -a
+
+    - name: Load custom configuration
+      run: |
+        [ -e files ] && mv files openwrt/files
+        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
+        chmod +x $DIY_P2_SH
+        cd openwrt
+        $GITHUB_WORKSPACE/$DIY_P2_SH
+
+    - name: Download package
+      id: package
+      run: |
+        cd openwrt
+        make defconfig
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compile the firmware
+      id: compile
+      run: |
+        cd openwrt
+        echo -e "$(nproc) thread compile"
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "status=success" >> $GITHUB_OUTPUT
+        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+
+    - name: Check space usage
+      if: (!cancelled())
+      run: df -hT
+
+    - name: Upload bin directory
+      uses: actions/upload-artifact@main
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      with:
+        name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: openwrt/bin
+
+    - name: Organize files
+      id: organize
+      if: (env.UPLOAD_FIRMWARE == 'true' || env.UPLOAD_RELEASE == 'true') && !cancelled()
+      run: |
+        set -euo pipefail
+
+        shopt -s nullglob
+        dirs=(openwrt/bin/targets/*/*)
+
+        if [ "${#dirs[@]}" -eq 0 ] || [ ! -d "${dirs[0]}" ]; then
+          echo "::error::Firmware target directory not found"
+          exit 1
+        fi
+
+        TARGET_DIR="${dirs[0]}"
+        UPLOAD_DIR="$GITHUB_WORKSPACE/upload"
+
+        mkdir -p "$UPLOAD_DIR"
+
+        find "$TARGET_DIR" -maxdepth 1 -type f \
+          -exec cp -t "$UPLOAD_DIR" -- {} +
+
+        if ! find "$UPLOAD_DIR" -maxdepth 1 -type f -print -quit | grep -q .; then
+          echo "::error::No firmware files found"
+          exit 1
+        fi
+
+        echo "Firmware source: $TARGET_DIR"
+        echo "Upload directory: $UPLOAD_DIR"
+        ls -lh "$UPLOAD_DIR"
+
+        echo "FIRMWARE=$TARGET_DIR" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: Upload firmware directory
+      uses: actions/upload-artifact@main
+      if: steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
+      with:
+        name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.FIRMWARE }}
+
+    - name: Generate release tag
+      id: tag
+      if: env.UPLOAD_RELEASE == 'true' && steps.organize.outputs.status == 'success' && !cancelled()
+      env:
+        WORKFLOW_NAME: ${{ github.workflow }}
+      run: |
+        SAFE_NAME="$(printf '%s' "$WORKFLOW_NAME" | sed -E 's/[[:space:]]+/-/g')"
+        echo "release_tag=${SAFE_NAME}-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+        touch release.txt
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: Upload firmware to release
+      uses: softprops/action-gh-release@master
+      if: steps.tag.outputs.status == 'success' && steps.organize.outputs.status == 'success' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        name: ${{ github.workflow }} ${{ steps.tag.outputs.release_tag }}
+        body_path: release.txt
+        files: upload/*
+        overwrite_files: true
+
+    - name: Delete workflow runs
+      uses: Mattraks/delete-workflow-runs@main
+      with:
+        retain_days: 0
+        keep_minimum_runs: 2
+
+    - name: Remove old Releases
+      uses: dev-drprasad/delete-older-releases@master
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      with:
+        keep_latest: 3
+        delete_tags: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
