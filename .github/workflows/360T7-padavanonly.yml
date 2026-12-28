@@ -93,8 +93,6 @@ jobs:
         chmod +x $DIY_P2_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P2_SH
-        cp $GITHUB_WORKSPACE/mt7981-fw-20240823 ./package/mtk/drivers/mt_wifi/files
-        sed -i 's/mt7981-fw-20240613/mt7981-fw-20240823/g' package/mtk/drivers/mt_wifi/Makefile
 
     - name: Download package
       id: package
