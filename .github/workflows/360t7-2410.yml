@@ -169,8 +169,11 @@ jobs:
     - name: Generate release tag
       id: tag
       if: env.UPLOAD_RELEASE == 'true' && steps.organize.outputs.status == 'success' && !cancelled()
+      env:
+        WORKFLOW_NAME: ${{ github.workflow }}
       run: |
-        echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+        SAFE_NAME="$(printf '%s' "$WORKFLOW_NAME" | sed -E 's/[[:space:]]+/-/g')"
+        echo "release_tag=${SAFE_NAME}-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
         touch release.txt
         echo "status=success" >> "$GITHUB_OUTPUT"
 
@@ -181,6 +184,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
+        name: ${{ github.workflow }} ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
         files: upload/*
         overwrite_files: true
