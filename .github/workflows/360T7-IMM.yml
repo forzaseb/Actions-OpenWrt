@@ -10,15 +10,15 @@
 # See /LICENSE for more information.
 #
 
-name: Immortalwrt 24.10 360T7 Official
+name: Immortalwrt 24.10 padavanonly
 
 on:
   repository_dispatch:
   workflow_dispatch:
 
 env:
-  REPO_URL: https://github.com/immortalwrt/immortalwrt
-  REPO_BRANCH: openwrt-24.10
+  REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-mtwifi
+  REPO_BRANCH: openwrt-24.10-6.6
   FEEDS_CONF: feeds.conf.default
   CONFIG_FILE: 360t7-imm.config
   DIY_P1_SH: diy-part1.sh
@@ -30,25 +30,41 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    # 固定镜像版本，避免 ubuntu-latest 漂移到新版本后再次踩坑（2026-12 已切到 26.04）
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Checkout
       uses: actions/checkout@main
 
-    - name: Initialization environment
+    - name: Initialization Environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-        sudo docker image prune --all --force
-        sudo -E apt-get -qq update
-        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
-        sudo -E apt-get -qq autoremove --purge
-        sudo -E apt-get -qq clean
-        sudo timedatectl set-timezone "$TZ"
+        # 1) 防御性处理：禁止 dpkg 的 postinst 在无 systemd 的 Runner 中启动/重启服务
+        printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+        sudo chmod +x /usr/sbin/policy-rc.d
+
+        # 2) 只做 update + install，不再做 full-upgrade（升级预装包正是本次失败的直接原因）
+        sudo apt-get -yqq purge firefox || true
+        sudo apt-get -yqq update
+        sudo apt-get -yqq clean
+
+        sudo apt-get install -y --no-install-recommends \
+          bc bison build-essential bzip2 ca-certificates ccache clang \
+          cmake cpio curl device-tree-compiler dos2unix file flex \
+          g++-multilib gawk gcc-multilib genisoimage gettext git jq \
+          libbpf-dev libclang-dev libdw-dev libelf-dev libncurses-dev libssl-dev lld \
+          llvm ninja-build patch perl pkgconf python3 python3-cryptography \
+          python3-dev python3-packaging python3-pyelftools python3-setuptools qemu-utils rsync swig \
+          unzip wget xz-utils zlib1g-dev zstd
+
+        # 3) timedatectl 依赖 systemd/dbus，在 Runner 里同样会失败，改为直接写时区文件
+        sudo ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
+        echo "$TZ" | sudo tee /etc/timezone >/dev/null
+
         sudo mkdir -p /workdir
-        sudo chown $USER:$GROUPS /workdir
+        sudo chown "$USER":"$GROUPS" /workdir
 
     - name: Clone source code
       working-directory: /workdir
@@ -111,38 +127,63 @@ jobs:
 
     - name: Organize files
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: (env.UPLOAD_FIRMWARE == 'true' || env.UPLOAD_RELEASE == 'true') && !cancelled()
       run: |
-        cd openwrt/bin/targets/*/*
-        rm -rf packages
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
+        set -euo pipefail
+
+        shopt -s nullglob
+        dirs=(openwrt/bin/targets/*/*)
+
+        if [ "${#dirs[@]}" -eq 0 ] || [ ! -d "${dirs[0]}" ]; then
+          echo "::error::Firmware target directory not found"
+          exit 1
+        fi
+
+        TARGET_DIR="${dirs[0]}"
+        UPLOAD_DIR="$GITHUB_WORKSPACE/upload"
+
+        mkdir -p "$UPLOAD_DIR"
+
+        find "$TARGET_DIR" -maxdepth 1 -type f \
+          -exec cp -t "$UPLOAD_DIR" -- {} +
+
+        if ! find "$UPLOAD_DIR" -maxdepth 1 -type f -print -quit | grep -q .; then
+          echo "::error::No firmware files found"
+          exit 1
+        fi
+
+        echo "Firmware source: $TARGET_DIR"
+        echo "Upload directory: $UPLOAD_DIR"
+        ls -lh "$UPLOAD_DIR"
+
+        echo "FIRMWARE=$TARGET_DIR" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@main
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+      if: steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
     - name: Generate release tag
       id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: env.UPLOAD_RELEASE == 'true' && steps.organize.outputs.status == 'success' && !cancelled()
       run: |
-        echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
         touch release.txt
-        [ ${UPLOAD_GOFILE} = true && ${{ steps.gofile.outputs.url }} ] && echo "🔗 [GoFile](${{ steps.gofile.outputs.url }})" >> release.txt
-        echo "status=success" >> $GITHUB_OUTPUT
+        echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Upload firmware to release
       uses: softprops/action-gh-release@master
-      if: steps.tag.outputs.status == 'success' && !cancelled()
+      if: steps.tag.outputs.status == 'success' && steps.organize.outputs.status == 'success' && !cancelled()
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
-        files: ${{ env.FIRMWARE }}/*
+        files: upload/*
+        overwrite_files: true
 
     - name: Delete workflow runs
       uses: Mattraks/delete-workflow-runs@main
