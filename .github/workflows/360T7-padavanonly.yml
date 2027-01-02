@@ -92,8 +92,7 @@ jobs:
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
         cd openwrt
         sh mtwifi_config/import-mtwifi-config.sh mt7981
-        sed -i 's/192.168.6.1/192.168.31.254/g' package/base-files/files/bin/config_generate
-        $GITHUB_WORKSPACE/$DIY_P2_SH
+        sed -i 's/192.168.1.1/192.168.31.254/g' package/base-files/files/bin/config_generate
 
     - name: Download package
       id: package
